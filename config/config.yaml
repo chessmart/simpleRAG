@@ -1,0 +1,9 @@
+# # application settings
+# app:
+#   name: my-project
+#   environment: development
+#   debug: true
+
+# File paths or data settings
+paths:
+  recipe_csv: /Users/alarabalasaygun/Desktop/Github_Projects/simpleRAG/recipes_notion/Recipes.csv
