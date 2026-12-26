@@ -27,21 +27,23 @@ def cosine_similarity(a, b):
 def retrieve(query, top_n=3):
    query_embedding = ollama.embed(model=EMBEDDING_MODEL, input=query)['embeddings'][0]
    # temporary list to store (chunk, similarity) pairs
-   results = index.query(vector=query_embedding, top_k=top_n, include_values=True)
-   return results
+   results = index.query(vector=query_embedding, top_k=top_n, include_metadata =True)
+   return results['matches']  # return the top N most relevant chunks
 
 # GENERATION PHASE
 
 input_query = input('Ask me a question: ')
 retrieved_knowledge = retrieve(input_query)
 
-print('Retrieved knowledge:')
-for chunk, similarity in retrieved_knowledge:
-  print(f' - (similarity: {similarity:.2f}) {chunk}')
+# print('Retrieved knowledge:')
+# for chunk, similarity in retrieved_knowledge:
+#   print(f' - (similarity: {similarity:.2f}) {chunk}')
 
+
+print(retrieved_knowledge[0])
 instruction_prompt = f'''You are a helpful chatbot.
 Use only the following pieces of context to answer the question. Don't make up any new information:
-{'\n'.join([f' - {chunk}' for chunk, similarity in retrieved_knowledge])}
+{'\n'.join([f' - {chunk["metadata"]["text"]}' for chunk in retrieved_knowledge])}
 '''
 
 stream = ollama.chat(
