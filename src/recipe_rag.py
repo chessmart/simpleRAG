@@ -60,3 +60,7 @@ print('Chatbot response:')
 for chunk in stream:
   print(chunk['message']['content'], end='', flush=True)
 
+# TODO: add reranking cross encoder
+# TODO: add BM25 retrieval step
+# TODO: investigate what chunking strategy is being used, and what to switch to
+# TODO: create a recipe chunker tailored to how recipes appear online
