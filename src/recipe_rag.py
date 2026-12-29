@@ -3,6 +3,7 @@ from pinecone import Pinecone, ServerlessSpec
 import os
 
 from dotenv import load_dotenv
+from sentence_transformers import CrossEncoder
 
 EMBEDDING_MODEL = 'hf.co/CompendiumLabs/bge-base-en-v1.5-gguf'
 LANGUAGE_MODEL = 'hf.co/bartowski/Llama-3.2-1B-Instruct-GGUF'
@@ -30,17 +31,40 @@ def retrieve(query, top_n=3):
    results = index.query(vector=query_embedding, top_k=top_n, include_metadata =True)
    return results['matches']  # return the top N most relevant chunks
 
+def reranker(query, retrieved_chunks):
+    """
+    Rerank the retrieved chunks based on their relevance to the query using a cross-encoder model.
+    
+    Args:
+        query (str): The input query.
+        retrieved_chunks (list): A list of retrieved chunks with their embeddings and metadata.
+        
+    Returns:
+        list: A list of reranked chunks based on their relevance to the query.
+    """
+    cross_encoder = CrossEncoder('cross-encoder/ms-marco-MiniLM-L-6-v2', device = 'cpu')
+
+    # Prepare input
+    encoder_pairs = [[query, chunk["metadata"]["text"]] for chunk in retrieved_chunks]
+    preds = cross_encoder.predict(encoder_pairs, 
+                             show_progress_bar = True, 
+                             device = "cpu", 
+                             convert_to_numpy = True)
+    for i in range(len(encoder_pairs)):
+       retrieved_chunks[i]["metadata"]["reranked_score"] = preds[i]
+
+    retrieved_chunks = sorted(retrieved_chunks, 
+                              key = lambda x : x["metadata"]["reranked_score"], 
+                              reverse = True)
+    
+    return retrieved_chunks
+
 # GENERATION PHASE
 
 input_query = input('Ask me a question: ')
 retrieved_knowledge = retrieve(input_query)
+retrieved_knowledge = reranker(input_query, retrieved_knowledge)
 
-# print('Retrieved knowledge:')
-# for chunk, similarity in retrieved_knowledge:
-#   print(f' - (similarity: {similarity:.2f}) {chunk}')
-
-
-print(retrieved_knowledge[0])
 instruction_prompt = f'''You are a helpful chatbot.
 Use only the following pieces of context to answer the question. Don't make up any new information:
 {'\n'.join([f' - {chunk["metadata"]["text"]}' for chunk in retrieved_knowledge])}
