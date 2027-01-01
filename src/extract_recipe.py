@@ -14,11 +14,13 @@ with several recipes) that can be rendered as:
   - recipe.to_text()     -> one Markdown-ish document (good for reading)
   - recipe.to_chunks()   -> section-level chunks under DEFAULT_MAX_TOKENS each, with flat
                             metadata, ready to embed + upsert to Pinecone
+  - recipe.to_tree()     -> tree of Nodes (recipe title -> headers -> subheaders, text on each),
+                            for writing your own chunker
   - recipe.problems()    -> reasons not to embed (block page, no recipe found, ...);
                             to_chunks() returns [] when there are any, unless force=True
 
 Usage:
-  python extract_recipe.py <url-or-html-file> [--chunks] [--force]
+  python extract_recipe.py <url-or-html-file> [--tree | --chunks] [--force]
 """
 
 from __future__ import annotations
@@ -139,6 +141,44 @@ class Section:
 
 
 @dataclass
+class Node:
+    """
+    One header in a recipe's tree (see Recipe.to_tree). The root is always the recipe title.
+
+    Recipe title                 level 0, kind "recipe"
+      Ingredients                level 1, kind "ingredients"
+        For the sauce            level 2, kind "ingredients"   texts: ["2 tbsp butter", ...]
+    """
+
+    title: str
+    kind: str  # recipe | overview | ingredients | instructions | notes | nutrition | article
+    level: int = 0  # depth in this tree, not the HTML h1-h6 number
+    recipe_title: str | None = None  # set on every node below the root; None on the root itself
+    path: list[str] = field(default_factory=list)  # titles from the root down to this node
+    texts: list[str] = field(default_factory=list)  # one ingredient / step / paragraph each
+    children: list[Node] = field(default_factory=list)  # subheaders
+
+    def add_child(self, title: str, kind: str = "", texts: list[str] | None = None) -> Node:
+        """Attach a subheader and return it. `kind` is inherited from this node unless given."""
+        child = Node(
+            title=title,
+            kind=kind or self.kind,
+            level=self.level + 1,
+            recipe_title=self.path[0],
+            path=self.path + [title],
+            texts=list(texts or []),
+        )
+        self.children.append(child)
+        return child
+
+    def walk(self):
+        """Yield this node, then every node below it, in page order."""
+        yield self
+        for child in self.children:
+            yield from child.walk()
+
+
+@dataclass
 class Recipe:
     title: str = ""
     url: str = ""
@@ -160,6 +200,7 @@ class Recipe:
     source: str = ""  # which extractor produced this: json-ld | microdata | heuristic
     body: str = ""  # fallback free text when no recipe structure could be found
     index: int = 0  # position on the page when a page holds several recipes
+    article: str = ""  # Markdown of the blog text around the recipe card; only used by to_tree()
 
     # ----- quality checks -------------------------------------------------- #
 
@@ -251,6 +292,44 @@ class Recipe:
             self.body,
         ]
         return "\n\n".join(b for b in blocks if b).strip() + "\n"
+
+    def to_tree(self) -> Node:
+        """
+        The recipe as a tree of headers: title -> header -> subheader, with text on each node.
+
+            for node in recipe.to_tree().walk():
+                print(node.recipe_title, node.path, node.texts)
+
+        Raises ValueError when the recipe has no title, because the title is always the root.
+        """
+        title = _one_line(self.title)
+        if not title:
+            raise ValueError(f"Can't build a tree without a recipe title: {self.url or 'unknown source'}")
+        root = Node(title=title, kind="recipe", path=[title])
+
+        overview = [t for t in map(_one_line, [self.description, *self._meta_lines()]) if t]
+        if overview:
+            root.add_child("Overview", "overview", overview)
+        for name, sections in (("Ingredients", self.ingredients), ("Instructions", self.instructions)):
+            if not any(s.items for s in sections):
+                continue
+            header = root.add_child(name, name.lower())
+            for sec in sections:
+                items = [_one_line(i) for i in sec.items]
+                if sec.title:
+                    header.add_child(_one_line(sec.title), texts=items)
+                else:  # no subheader: the text belongs to the header itself
+                    header.texts += items
+        if self.notes:
+            root.add_child("Notes", "notes", [_one_line(n) for n in self.notes])
+        if self.nutrition:
+            root.add_child("Nutrition (per serving)", "nutrition", [f"{k}: {v}" for k, v in self.nutrition.items()])
+        if markdown := self.article or self.body:
+            article = root.add_child("Article", "article")
+            _add_markdown(article, markdown)
+            if not article.texts and not article.children:
+                root.children.remove(article)
+        return root
 
     def recipe_id(self) -> str:
         """Stable id: normalised URL (+ recipe index on multi-recipe pages), else title, else content."""
@@ -803,6 +882,97 @@ def html_to_markdown(root: Tag) -> str:
     return re.sub(r"\n{3,}", "\n\n", text).strip()
 
 
+def _one_line(text: str) -> str:
+    """Collapse line breaks left over from how the HTML source was wrapped."""
+    return " ".join(text.split())
+
+
+def _markdown_blocks(markdown: str) -> list[tuple[int, str]]:
+    """
+    Split html_to_markdown() output into (heading level, text) pairs, level 0 meaning plain text.
+    Each paragraph, list item and table row is its own block; list markers are removed.
+    """
+    blocks: list[tuple[int, str]] = []
+    continues = False  # a line right after another one is the same sentence, wrapped in the source
+    for line in markdown.split("\n"):
+        line = line.strip()
+        if not line:
+            continues = False
+        elif m := re.match(r"(#{1,6}) (.+)", line):
+            blocks.append((len(m[1]), m[2]))
+            continues = True
+        elif m := re.match(r"(?:-|\d{1,3}\.) (.+)", line):
+            blocks.append((0, m[1]))
+            continues = True
+        elif continues and not line.startswith("| "):
+            level, text = blocks[-1]
+            blocks[-1] = (level, f"{text} {line}")
+        else:
+            blocks.append((0, line))
+            continues = True
+    return blocks
+
+
+def _add_markdown(parent: Node, markdown: str) -> None:
+    """
+    Hang Markdown headings and their text under `parent`, nested by heading level: an h3 goes
+    under the h2 before it, even when a level is skipped. An h1, or a heading that just repeats the
+    recipe title, doesn't become a node (the root is the title); its text goes on `parent`.
+    """
+    open_nodes = [(0, parent)]  # the chain of headers we're currently inside, outermost first
+    for level, text in _markdown_blocks(markdown):
+        if level:
+            text = text.lstrip("-–— ") or text  # "– Preparation" -> "Preparation"
+        if not level:
+            open_nodes[-1][1].texts.append(text)
+        elif level == 1 or text.casefold() == parent.path[0].casefold():
+            del open_nodes[1:]
+        else:
+            while open_nodes[-1][0] >= level:
+                open_nodes.pop()
+            open_nodes.append((level, open_nodes[-1][1].add_child(text)))
+
+    def prune(node: Node) -> None:
+        for child in node.children:
+            prune(child)
+        node.children = [c for c in node.children if c.texts or c.children]
+
+    prune(parent)
+
+
+# Wrappers that the common recipe plugins put around the recipe card.
+_CARD_SELECTOR = ".wprm-recipe-container, .tasty-recipes, .mv-create-card, .easyrecipe, .zrdn-recipe-container"
+
+
+def _extract_article(soup: BeautifulSoup, recipes: list[Recipe]) -> str:
+    """Markdown of the page's text without the recipe card(s). Mutates `soup`."""
+    root = soup.find("main") or soup.find("article") or soup.body or soup
+    _strip_noise(root)
+    for card in root.select(_CARD_SELECTOR):
+        if not card.decomposed:
+            card.decompose()
+
+    def key(text: str) -> str:
+        return _one_line(text).casefold()
+
+    known = {key(i) for r in recipes for s in r.ingredients + r.instructions for i in s.items}
+    # Notes aren't in `known`: they can come from an article list ("Tips"), whose headers we want to keep.
+
+    # Unknown plugin: the card is the closest element holding both lists, as long as it is mostly
+    # recipe text. Otherwise it's the whole post, and only the repeated lines are dropped below.
+    ing, ins = _best_container(root, _INGREDIENT_HINT), _best_container(root, _INSTRUCTION_HINT)
+    if ing is not None and ins is not None:
+        ing_parents = [ing, *ing.parents]
+        card = next((p for p in [ins, *ins.parents] if any(p is q for q in ing_parents)), None)
+        if card is not None and card is not root and card not in root.parents:
+            in_lists = sum(len(t) for li in card.find_all("li") if (t := key(clean(li.get_text(" ")))) in known)
+            if in_lists * 2 >= len(key(card.get_text(" "))):
+                card.decompose()
+
+    blocks = [(lvl, t) for lvl, t in _markdown_blocks(html_to_markdown(root)) if lvl or key(t) not in known]
+    return "\n\n".join(f"{'#' * lvl} {t}" if lvl else t for lvl, t in blocks)
+
+
 def _page_title(soup: BeautifulSoup) -> str:
     h1 = soup.find("h1")
     if h1 and (t := clean(h1.get_text(" "))):
@@ -861,6 +1031,7 @@ def _fill_from_html(recipe: Recipe, html_text: str | bytes, encoding: str | None
     Structured data is sometimes incomplete. Fill what's missing from the visible HTML:
       - missing ingredients or instructions
       - ingredient groups ('For the sauce') when JSON-LD gave the same items as one flat list
+      - instruction groups, under the same condition
     """
     ingredients, instructions, notes, _ = _heuristic_parts(_soup(html_text, encoding))
     flat = [i for s in recipe.ingredients for i in s.items]
@@ -871,6 +1042,10 @@ def _fill_from_html(recipe: Recipe, html_text: str | bytes, encoding: str | None
         recipe.ingredients = ingredients
     if not recipe.instructions and instructions:
         recipe.instructions = instructions
+    elif len(instructions) > 1 and len(recipe.instructions) == 1 and not recipe.instructions[0].title:
+        # Same rule as ingredients: take the page's step groups only when no step is lost or added.
+        if sum(len(s.items) for s in instructions) == len(recipe.instructions[0].items):
+            recipe.instructions = instructions
     if not recipe.notes and notes:
         recipe.notes = notes
     if recipe.ingredients is ingredients or recipe.instructions is instructions:
@@ -905,6 +1080,8 @@ def extract_recipes(html_text: str | bytes, url: str = "", encoding: str | None 
         r.url, r.index = url, (i if len(recipes) > 1 else 0)
         if not r.title and len(recipes) == 1:  # structured data occasionally omits the name
             r.title = page_title
+    if not recipes[0].body:  # body already holds the whole page when no recipe card was found
+        recipes[0].article = _extract_article(_soup(html_text, encoding), recipes)
     return recipes
 
 
@@ -948,7 +1125,18 @@ if __name__ == "__main__":
         if problems := r.problems():
             note = "embedding anyway (--force)" if force else "skipped by to_chunks(); use --force to override"
             print(f"WARNING [{r.title or 'untitled'}]: {'; '.join(problems)} - {note}", file=sys.stderr)
-    if "--chunks" in sys.argv:
+    if "--tree" in sys.argv:
+        for r in recipes:
+            try:
+                tree = r.to_tree()
+            except ValueError as e:
+                print(f"WARNING: {e}", file=sys.stderr)
+                continue
+            for node in tree.walk():
+                print(f"{'    ' * node.level}{node.title}  [{node.kind}, level {node.level}]")
+                for text in node.texts:
+                    print(f"{'    ' * node.level}  - {text}")
+    elif "--chunks" in sys.argv:
         chunks = [c for r in recipes for c in r.to_chunks(force=force)]
         print(json.dumps(chunks, indent=2, ensure_ascii=False))
     else:
